@@ -1,22 +1,29 @@
 <script setup>
 /** Vendor */
-import { computed, onBeforeMount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
+
+/** Aztec wallet-sdk */
+import { WalletManager } from '@aztec/wallet-sdk/manager';
+import { Fr } from '@aztec/foundation/curves/bn254';
 
 /** UI */
 import JsonViewer from "@/components/ui/JsonViewer/JsonViewer.vue"
 import Tooltip from '@/components/ui/Tooltip.vue'
 
-const STORAGE_KEY = "azguard:sessions:sdk";
+const APP_ID = 'azguard-test-app';
 
-let azguard;
+/** wallet-sdk state */
+let provider = null;   // WalletProvider (for disconnect)
+let wallet = null;     // Wallet proxy (for method calls)
+let unsubDisconnect;   // cleanup fn from provider.onDisconnect
 
-const installed = ref();
-const session = ref();
-const accounts = computed(() => session.value?.accounts ?? []);
+const connected = ref(false);
+const discovering = ref(false);
+const accounts = ref([]);        // { address, alias }[]
 
 const sender = ref()
-const contract = ref("0x03f5eb79b443df7879b6903082dc0585d235011fdf42c91594c72dce2d64adc3")
-const recipient = ref("0x02c2a6d5a406673674d8405ecb48f7cb26322a6b7d7724ee1b47be8c61d0467f")
+const contract = ref("0x1b73a86b4d7d3c1854e61169c68d43dfb58b98f4f74e87cee0cfb80661e67a45")
+const recipient = ref("0x0dd2b9cc44e652ed6eb21b48d52593be0f25d9bbdb7556fff96d4e717dbcb4ac")
 const amount = ref("100")
 const params = ref();
 const result = ref();
@@ -24,78 +31,25 @@ const result = ref();
 const loading = ref();
 const showSession = ref();
 
-const getChain = (account) => account?.substring(0, account.lastIndexOf(":"));
-
-const getAddress = (account) => account?.split(":").at(-1);
-
-const buildConnectionParams = () => {
+const providerInfo = computed(() => {
+	if (!provider) return null;
 	return {
-		dappMetadata: {
-			name: "Azguard Test App (SDK)",
-			description: "Simple app showing how to interact with the Azguard Wallet via Azguard SDK",
-			logo: "https://somestaffspace.fra1.digitaloceanspaces.com/logo.png",
-			url: "https://azguardwallet.io/",
-		},
-		requiredPermissions: [
-			{
-				chains: [
-					"aztec:1674512022",
-				],
-				methods: [
-					"register_contract",
-					"send_transaction",
-					"call",
-					"simulate_utility",
-				],
-				events: [],
-			},
-		],
-		optionalPermissions: [
-			{
-				chains: [
-					"aztec:1721521349",
-					"aztec:0",
-				],
-				methods: [
-					"register_contract",
-					"send_transaction",
-					"call",
-					"simulate_utility",
-				],
-				events: [],
-			},
-		]
-	}
-}
+		id: provider.id,
+		name: provider.name,
+		type: provider.type,
+		metadata: provider.metadata,
+	};
+});
 
-const buildExecutionParams = () => {
+const getAddress = (account) => account?.address ?? account;
+
+const buildPreviewParams = () => {
+	const addr = getAddress(sender.value);
 	return {
-		sessionId: session.value?.id,
-		operations: [
-			{
-				kind: "register_contract",
-				chain: getChain(sender.value),
-				address: contract.value,
-			},
-			{
-				kind: "simulate_utility",
-				account: sender.value,
-				contract: contract.value,
-				method: "balance_of_private",
-				args: [getAddress(sender.value)],
-			},
-			{
-				kind: "send_transaction",
-				account: sender.value,
-				actions: [
-					{
-						kind: "call",
-						contract: contract.value,
-						method: "transfer",
-						args: [recipient.value, amount.value],
-					}
-				]
-			},
+		steps: [
+			{ method: "registerContract", args: [contract.value] },
+			{ method: "simulateUtility", call: { contract: contract.value, method: "balance_of_private", args: [addr] } },
+			{ method: "sendTx", actions: [{ contract: contract.value, method: "transfer", args: [recipient.value, amount.value] }] },
 		]
 	};
 }
@@ -104,53 +58,133 @@ const selectSender = (account) => {
 	sender.value = account;
 }
 
-const tryToRestoreSession = async () => {
-	try {
-		loading.value = true;
-		const sessionId = localStorage.getItem(STORAGE_KEY);
-		if (sessionId) {
-			session.value = await azguard.request("get_session", sessionId);
-		}
-	}
-	catch (error) {
-		console.error("Failed to restore session:", error);
-	}
-	finally {
-		loading.value = false;
-	}
-}
-
 const connect = async () => {
 	try {
 		loading.value = true;
-		session.value = await azguard.request("connect", buildConnectionParams());
-		localStorage.setItem(STORAGE_KEY, session.value.id);
+		discovering.value = true;
+
+		const chainInfo = { chainId: new Fr(0), version: new Fr(1) };
+
+		const manager = WalletManager.configure({
+			extensions: { enabled: true },
+		});
+
+		const discovery = manager.getAvailableWallets({
+			chainInfo,
+			appId: APP_ID,
+		});
+
+		// Take the first discovered wallet
+		for await (const wp of discovery.wallets) {
+			provider = wp;
+			discovery.cancel();
+			break;
+		}
+
+		if (!provider) {
+			console.error("No wallet discovered");
+			return;
+		}
+
+		discovering.value = false;
+
+		// Establish secure channel (key exchange) and auto-confirm
+		// Note: emoji verification is one-sided (extension popup doesn't show emojis),
+		// so we skip it in this test dApp.
+		const pending = await provider.establishSecureChannel(APP_ID);
+		wallet = await pending.confirm();
+		connected.value = true;
+
+		// Listen for unexpected disconnect
+		unsubDisconnect = provider.onDisconnect(() => {
+			console.warn("Wallet disconnected unexpectedly");
+			cleanup();
+		});
+
+		// Fetch accounts
+		const accts = await wallet.getAccounts();
+		accounts.value = accts.map(a => ({
+			address: typeof a === 'object' && a.item ? a.item.toString() : (a.address ?? String(a)),
+			alias: a.alias ?? '',
+		}));
 	}
 	catch (error) {
 		console.error("Failed to connect:", error);
 	}
 	finally {
 		loading.value = false;
+		discovering.value = false;
 	}
+}
+
+const cleanup = () => {
+	unsubDisconnect?.();
+	unsubDisconnect = undefined;
+	provider = null;
+	wallet = null;
+	connected.value = false;
+	accounts.value = [];
+	sender.value = undefined;
+	result.value = undefined;
 }
 
 const disconnect = async () => {
 	try {
 		loading.value = true;
-		await azguard.request("close_session", session.value.id);
+		if (provider && !provider.isDisconnected()) {
+			await provider.disconnect();
+		}
 	}
 	catch (error) {
 		console.error("Failed to disconnect:", error);
 	}
 	finally {
+		cleanup();
 		loading.value = false;
 	}
 }
 
 const execute = async() => {
+	if (!wallet) return;
 	try {
 		loading.value = true;
-		result.value = await azguard.request("execute", params.value);
+		const results = [];
+
+		const addr = getAddress(sender.value);
+
+		// Step 1: Register the token contract
+		try {
+			await wallet.registerContract({ address: contract.value });
+			results.push({ step: "registerContract", status: "ok" });
+		} catch (err) {
+			results.push({ step: "registerContract", error: err.message });
+		}
+
+		// Step 2: Check balance
+		try {
+			const balanceResult = await wallet.simulateUtility(
+				{ contractAddress: contract.value, functionName: "balance_of_private", args: [addr] },
+				{ scope: addr },
+			);
+			results.push({ step: "balance_of_private", result: balanceResult });
+		} catch (err) {
+			results.push({ step: "balance_of_private", error: err.message });
+		}
+
+		// Step 3: Transfer
+		try {
+			const txResult = await wallet.sendTx(
+				{
+					calls: [{ contractAddress: contract.value, functionName: "transfer", args: [recipient.value, amount.value] }],
+				},
+				{ from: addr },
+			);
+			results.push({ step: "transfer", result: txResult });
+		} catch (err) {
+			results.push({ step: "transfer", error: err.message });
+		}
+
+		result.value = results;
 	}
 	catch (error) {
 		console.error("Failed to execute:", error);
@@ -161,58 +195,43 @@ const execute = async() => {
 	}
 }
 
-const onSessionUpdated = (session) => {
-	session.value = session;
-}
-
-const onSessionClosed = () => {
-	localStorage.removeItem(STORAGE_KEY);
-	session.value = undefined;
-}
-
-onBeforeMount(async () => {
-	const detectAzguard = setInterval(async () => {
-		if (window.azguard) {
-			clearInterval(detectAzguard);
-			installed.value = true;
-
-			azguard = window.azguard.createClient();
-			azguard.on("session_updated", onSessionUpdated)
-			azguard.on("session_closed", onSessionClosed)
-			
-			await tryToRestoreSession();
-		}
-	}, 50);
-})
+onBeforeUnmount(() => {
+	if (provider && !provider.isDisconnected()) {
+		provider.disconnect().catch(() => {});
+	}
+	cleanup();
+});
 
 watch(
 	() => accounts.value,
 	() => {
-		selectSender(accounts.value.at(0));
+		if (accounts.value.length && !sender.value) {
+			selectSender(accounts.value[0]);
+		}
 	},
 );
 
 watch(
 	() => [
-		session.value,
 		sender.value,
 		contract.value,
 		recipient.value,
 		amount.value,
 	],
 	() => {
-		params.value = buildExecutionParams();
+		params.value = buildPreviewParams();
 	},
+	{ immediate: true },
 );
 </script>
 
 <template>
 	<Flex justify="center">
 		<Flex direction="column" align="center" justify="center" gap="12" :class="$style.wrapper">
-			<template v-if="!installed">
-				<Text size="14" color="secondary">Azguard Wallet not found :(</Text>
+			<template v-if="discovering">
+				<Text size="14" color="secondary">Discovering wallets...</Text>
 			</template>
-			<template v-else-if="!session">
+			<template v-else-if="!connected">
 				<Flex direction="column" gap="12" :class="$style.section">
 					<Flex
 						@click="connect"
@@ -228,8 +247,8 @@ watch(
 			</template>
 			<template v-else>
 				<Flex justify="end" wide :style="{width: '450px'}">
-					<JsonViewer v-if="showSession" @close="showSession = false" :data="session" :modal="true" />
-					<Text @click="showSession = true" size="13" color="tertiary" :class="$style.session_info">View session info</Text>
+					<JsonViewer v-if="showSession" @close="showSession = false" :data="providerInfo" :modal="true" />
+					<Text @click="showSession = true" size="13" color="tertiary" :class="$style.session_info">View provider info</Text>
 				</Flex>
 				<Flex direction="column" gap="16" :class="$style.section_big">
 					<Flex direction="column" align="start" gap="6" :class="$style.accounts" :style="{width: '100%'}">
@@ -242,7 +261,7 @@ watch(
 							color="secondary"
 							:class="[$style.account, account === sender && $style.account_selected]"
 						>
-							{{ getAddress(account).substring(0, 14) }} ••• {{ getAddress(account).substring(58) }}
+							{{ getAddress(account).substring(0, 14) }} ... {{ getAddress(account).substring(58) }}
 						</Text>
 					</Flex>
 
@@ -263,21 +282,21 @@ watch(
 
 					<Flex direction="column" align="start" gap="4" :style="{width: '100%'}" wide>
 						<Flex align="center" justify="between" wide>
-							<Text size="14" color="primary">Params to send</Text>
+							<Text size="14" color="primary">Params preview</Text>
 							<Tooltip side="top" position="end">
 								<Icon name="info" color="tertiary" />
 
 								<template #content>
 									<Flex :style="{width: '250px'}">
 										<Text size="13" weight="500" color="primary">
-											You can specify any parameters you want by editing the input below.
+											Preview of the wallet method calls that will be made.
 										</Text>
 									</Flex>
 								</template>
 							</Tooltip>
-							
+
 						</Flex>
-						
+
 						<Flex align="start" direction="column" justify="start" gap="12" :class="$style.json_viewer">
 							<JsonViewer v-model:data="params" />
 						</Flex>

@@ -15,8 +15,8 @@ const accounts = computed(() => [
 ])
 
 const sender = ref()
-const contract = ref("0x03f5eb79b443df7879b6903082dc0585d235011fdf42c91594c72dce2d64adc3")
-const recipient = ref("0x02c2a6d5a406673674d8405ecb48f7cb26322a6b7d7724ee1b47be8c61d0467f")
+const contract = ref("0x2bd2387125f6da02c15fc2500c928291ffd9ca389cce87c0aa2107d2963ffe05")
+const recipient = ref("0x0dd2b9cc44e652ed6eb21b48d52593be0f25d9bbdb7556fff96d4e717dbcb4ac")
 const amount = ref("100")
 const params = ref();
 const result = ref();
@@ -33,7 +33,7 @@ const buildConnectionParams = () => {
 		requiredNamespaces: {
 			aztec: {
 				chains: [
-					"aztec:1674512022",
+					"aztec:0",
 				],
 				methods: [
 					"register_contract",
@@ -47,7 +47,7 @@ const buildConnectionParams = () => {
 		optionalNamespaces: {
 			aztec: {
 				chains: [
-					"aztec:1721521349",
+					"aztec:0",
 					"aztec:0",
 				],
 				methods: [
@@ -75,6 +75,13 @@ const buildExecutionParams = () => {
 						kind: "register_contract",
 						chain: getChain(sender.value),
 						address: contract.value,
+					},
+					{
+						kind: "simulate_utility",
+						account: sender.value,
+						contract: contract.value,
+						method: "sync_private_state",
+						args: [],
 					},
 					{
 						kind: "simulate_utility",
